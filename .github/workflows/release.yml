@@ -1,0 +1,240 @@
+name: Build and release
+
+# Builds @precinct/muniment from a v<version> tag on the private source
+# repository's main, runs its Index e2e, and publishes the unsigned tarball
+# here as a GitHub Release with an attestation of SHA256SUMS. Dovetail's
+# publish-muniment-market.yml verifies that attestation (this workflow, on this
+# repository's main), signs the package and puts it on the official Alcove
+# index (precinct-charter docs/release.md section 7).
+#
+# The schedule releases the newest v<major>.<minor>.<patch> tag not yet
+# released here. A manual run takes a tag (prereleases too), or with none
+# builds and checks the source's main without releasing.
+on:
+  schedule:
+    - cron: '2,32 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'v<version> on precinct-muniment main (blank: check main, no release)'
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: yiyiSmallti/precinct-muniment
+
+jobs:
+  resolve:
+    name: Pick the source tag
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      commit: ${{ steps.pick.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          path: src
+          fetch-depth: 0
+          ssh-key: ${{ secrets.MUNIMENT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Pick the tag and check it is on main
+        id: pick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          cd src
+          release='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          prerelease='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'
+          tag=$REQUESTED_TAG
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            tag=$(git tag --list 'v*' | grep -E "$release" | sort -V | tail -n 1 || true)
+            if [[ -z $tag ]]; then
+              echo 'precinct-muniment has no v* tag yet.'; exit 0
+            fi
+            if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null) && [[ $draft != true ]]; then
+              echo "$tag is already released here."; exit 0
+            fi
+          elif [[ -z $tag ]]; then
+            echo "commit=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+            echo 'No tag: checking main without releasing.'; exit 0
+          fi
+          if [[ ! $tag =~ $release && ! $tag =~ $prerelease ]]; then
+            echo "::error::$tag is not v<major>.<minor>.<patch>[-pre]"; exit 1
+          fi
+          commit=$(git rev-parse --verify "refs/tags/$tag^{commit}") \
+            || { echo "::error::precinct-muniment has no tag $tag"; exit 1; }
+          git merge-base --is-ancestor "$commit" origin/main \
+            || { echo "::error::$tag is not on precinct-muniment main"; exit 1; }
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null) && [[ $draft != true ]]; then
+            echo "::error::$tag is already released here"; exit 1
+          fi
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Check and pack
+    needs: resolve
+    if: needs.resolve.outputs.commit != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: src
+          ssh-key: ${{ secrets.MUNIMENT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yiyiSmallti/quire
+          path: .deps/quire
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yiyiSmallti/precinct-index
+          ref: main
+          path: .deps/precinct-index
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install the Index runtime modules and fonts
+        shell: bash
+        run: |
+          # pi-ai is pinned to the version Alcove ships (precinct-alcove installer/stage-runtime.sh).
+          mkdir -p "$RUNNER_TEMP/modules" && cd "$RUNNER_TEMP/modules"
+          npm init -y >/dev/null
+          deps=$(node -p 'Object.entries(require(process.argv[1]).dependencies || {}).map(([k, v]) => k + "@" + v).join(" ")' "$GITHUB_WORKSPACE/.deps/precinct-index/package.json")
+          npm i --no-audit --no-fund @earendil-works/pi-ai@1.8.0 $deps
+          # bid_source keeps full-page shots of Chinese pages as evidence.
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk >/dev/null
+      - name: Build the plugin
+        shell: bash
+        working-directory: src
+        run: |
+          (cd plugin && npm ci --no-audit --no-fund)
+          QUIRE_REPO="$GITHUB_WORKSPACE/.deps/quire" node plugin/build.mjs
+      - name: Index e2e
+        shell: bash
+        working-directory: src
+        env:
+          MUNIMENT_E2E_INDEX_BIN: ${{ github.workspace }}/.deps/precinct-index/bin.js
+          ALCOVE_RUNTIME_MODULES: ${{ runner.temp }}/modules/node_modules
+          MUNIMENT_E2E_REPORT_DIR: ${{ runner.temp }}/muniment-e2e-report
+        run: |
+          export MUNIMENT_E2E_CHROME=$(command -v google-chrome)
+          node e2e/run.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-report
+          path: ${{ runner.temp }}/muniment-e2e-report/
+          if-no-files-found: ignore
+      - name: Pack and checksum
+        shell: bash
+        run: |
+          mkdir -p out/release
+          (cd src/plugin && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/out/release")
+          cd out/release
+          shopt -s nullglob
+          packages=(precinct-muniment-*.tgz)
+          if [[ ${#packages[@]} -ne 1 ]]; then
+            echo "Expected one package, found ${#packages[@]}" >&2
+            exit 1
+          fi
+          tar -xzOf "${packages[0]}" package/lib/engine/ENGINE.json >/dev/null \
+            || { echo 'The package lacks the copied Quire engine' >&2; exit 1; }
+          sha256sum "${packages[@]}" > SHA256SUMS
+      - name: The tag matches the package version
+        if: needs.resolve.outputs.tag != ''
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          version=$(node -p 'require("./src/plugin/package.json").version')
+          [[ "$TAG" == "v$version" ]] \
+            || { echo "::error::tag $TAG does not match plugin/package.json version $version"; exit 1; }
+      - name: Attest the package checksums
+        if: needs.resolve.outputs.tag != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: precinct-muniment-${{ needs.resolve.outputs.commit }}
+          path: out/release/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: precinct-muniment-${{ needs.resolve.outputs.commit }}
+          path: packages
+      - name: Upload to a draft, check the digests, publish
+        shell: bash
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          sha256sum --check SHA256SUMS
+          assets=(precinct-muniment-*.tgz SHA256SUMS)
+
+          {
+            echo 'Alcove 插件 `@precinct/muniment` 和 SHA-256 校验清单（未签名；正式市场由 Dovetail 签名上架）：'
+            echo
+            for f in precinct-muniment-*.tgz; do echo "- \`$f\`"; done
+            echo
+            echo "源码：precinct-muniment（私有）的 $TAG，提交 $SOURCE_COMMIT"
+            echo "构建记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/notes.md"
+          # The tag here marks this repository's commit the build ran on, which
+          # is what the attestation records; a draft left by an earlier run is
+          # pointed at this run.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Muniment $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release upload "$TAG" --clobber "${assets[@]}"
+
+          release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          expected=$(sha256sum "${assets[@]}" | sed 's/^/sha256:/' | sort)
+          actual=$(gh api "repos/$GH_REPO/releases/$release_id/assets" --paginate \
+            --jq '.[] | select(.state == "uploaded") | "\(.digest)  \(.name)"' | sort)
+          diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+
+          prerelease=false latest=true
+          if [[ $TAG == *-* ]]; then prerelease=true latest=false; fi
+          gh release edit "$TAG" --draft=false --prerelease="$prerelease" --latest="$latest"
