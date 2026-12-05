@@ -6,4 +6,4 @@ Alcove 投标插件 `@precinct/muniment` 的发布包。源码在私有仓库 pr
 
 Alcove 用户不用从这里下载：Dovetail 核对构建证明之后签名，再上架 Alcove 插件市场，在 Alcove 的插件页安装即可。安装前要先装 `@precinct/quire`（>=0.3.0），要求 Alcove >=0.1.7。
 
-`release.yml` 每半小时检查一次源码 `main` 上有没有还没发布的 `v<版本>` tag。有的话，它会构建插件、跑一遍 Index 端到端验收、打包并发布。
+发版时先在源码 `main` 上推 `v<版本>` tag，再手动运行本仓库的 `release.yml` 并填上这个 tag。它会核对 tag 在 `main` 上，然后构建插件、跑 Index 端到端验收（含配套 Quire 的两步检查），打包发布。不填 tag 时只检查 `main`，不发布。

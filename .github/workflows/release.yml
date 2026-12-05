@@ -7,12 +7,12 @@ name: Build and release
 # repository's main), signs the package and puts it on the official Alcove
 # index (precinct-charter docs/release.md section 7).
 #
-# The schedule releases the newest v<major>.<minor>.<patch> tag not yet
-# released here. A manual run takes a tag (prereleases too), or with none
-# builds and checks the source's main without releasing.
+# Run it by hand after pushing the tag to precinct-muniment:
+#   gh workflow run release.yml -R yiyiSmallti/muniment-releases -f tag=v<version>
+# Without a tag it builds and checks the source's main and releases nothing.
+# (No schedule: GitHub turns schedules off in quiet repositories, and a tag
+# that keeps failing would be rebuilt on every tick.)
 on:
-  schedule:
-    - cron: '2,32 * * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -20,7 +20,7 @@ on:
         type: string
 
 concurrency:
-  group: release
+  group: release-${{ inputs.tag || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -59,15 +59,7 @@ jobs:
           release='^v[0-9]+\.[0-9]+\.[0-9]+$'
           prerelease='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'
           tag=$REQUESTED_TAG
-          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
-            tag=$(git tag --list 'v*' | grep -E "$release" | sort -V | tail -n 1 || true)
-            if [[ -z $tag ]]; then
-              echo 'precinct-muniment has no v* tag yet.'; exit 0
-            fi
-            if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null) && [[ $draft != true ]]; then
-              echo "$tag is already released here."; exit 0
-            fi
-          elif [[ -z $tag ]]; then
+          if [[ -z $tag ]]; then
             echo "commit=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
             echo 'No tag: checking main without releasing.'; exit 0
           fi
@@ -78,8 +70,11 @@ jobs:
             || { echo "::error::precinct-muniment has no tag $tag"; exit 1; }
           git merge-base --is-ancestor "$commit" origin/main \
             || { echo "::error::$tag is not on precinct-muniment main"; exit 1; }
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null) && [[ $draft != true ]]; then
-            echo "::error::$tag is already released here"; exit 1
+          # Only "release not found" means unreleased; any other gh error stops.
+          if out=$(gh release view "$tag" --json isDraft --jq .isDraft 2>&1); then
+            [[ $out == true ]] || { echo "::error::$tag is already released here"; exit 1; }
+          elif [[ $out != *'release not found'* ]]; then
+            echo "::error::$out"; exit 1
           fi
           printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
 
@@ -126,6 +121,7 @@ jobs:
           deps=$(node -p 'Object.entries(require(process.argv[1]).dependencies || {}).map(([k, v]) => k + "@" + v).join(" ")' "$GITHUB_WORKSPACE/.deps/precinct-index/package.json")
           npm i --no-audit --no-fund @earendil-works/pi-ai@1.8.0 $deps
           # bid_source keeps full-page shots of Chinese pages as evidence.
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk >/dev/null
       - name: Build the plugin
         shell: bash
@@ -141,14 +137,21 @@ jobs:
           ALCOVE_RUNTIME_MODULES: ${{ runner.temp }}/modules/node_modules
           MUNIMENT_E2E_REPORT_DIR: ${{ runner.temp }}/muniment-e2e-report
         run: |
+          # The Quire it pairs with, packed from Quire main, for the
+          # cross-plugin checks (Quire reads the draft, preview editing).
+          mkdir -p "$RUNNER_TEMP/quire-pack"
+          (cd "$GITHUB_WORKSPACE/.deps/quire/plugin" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/quire-pack")
+          export MUNIMENT_E2E_QUIRE=$(ls "$RUNNER_TEMP"/quire-pack/precinct-quire-*.tgz)
           export MUNIMENT_E2E_CHROME=$(command -v google-chrome)
           node e2e/run.mjs
+      # The report quotes the plugin's prompts; keep it only when something failed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: failure()
         with:
           name: e2e-report
           path: ${{ runner.temp }}/muniment-e2e-report/
           if-no-files-found: ignore
+          retention-days: 7
       - name: Pack and checksum
         shell: bash
         run: |
@@ -178,9 +181,12 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: out/release/SHA256SUMS
+      # Only a tagged build hands its package on; a check of main publishes nothing.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.resolve.outputs.tag != ''
         with:
           name: precinct-muniment-${{ needs.resolve.outputs.commit }}
+          retention-days: 1
           path: out/release/
           compression-level: 0
           if-no-files-found: error
@@ -221,9 +227,12 @@ jobs:
           } > "$RUNNER_TEMP/notes.md"
           # The tag here marks this repository's commit the build ran on, which
           # is what the attestation records; a draft left by an earlier run is
-          # pointed at this run.
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          # pointed at this run. A published release is never touched.
+          if out=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>&1); then
+            [[ $out == true ]] || { echo "::error::$TAG is already published"; exit 1; }
             gh release edit "$TAG" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes.md"
+          elif [[ $out != *'release not found'* ]]; then
+            echo "::error::$out"; exit 1
           else
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Muniment $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
